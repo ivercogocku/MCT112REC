@@ -29,7 +29,3 @@ VALIDAR_MTI=SI
 VALIDAR_LONGITUD=SI
 VALIDAR_CANTIDADES=SI
 VALIDAR_INTEGRIDAD=SI
-
-; Obligatorio: ruta a un EBC aprobado, únicamente como fuente de los 128 bytes de cabecera.
-; La cabecera es copiada sin modificaciones en esta versión preliminar.
-RUTA_PLANTILLA_CABECERA=D:\MCT112REC\CONFIG\CABECERA_EBC_BASE.EBC
