@@ -1,0 +1,29 @@
+name: Diagnostico Runner Windows
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  diagnostico:
+    name: Verificar asignacion de runner Windows
+    runs-on: windows-latest
+    timeout-minutes: 5
+    steps:
+      - name: Confirmar inicio del runner
+        shell: pwsh
+        run: |
+          Write-Output "RUNNER_INICIADO"
+          Write-Output "Sistema operativo:"
+          Get-CimInstance Win32_OperatingSystem | Select-Object Caption, Version
+          Write-Output "PowerShell:"
+          $PSVersionTable.PSVersion
+          Write-Output "Dotnet instalado:"
+          if (Get-Command dotnet -ErrorAction SilentlyContinue) {
+            dotnet --info
+          } else {
+            Write-Output "DOTNET_NO_ENCONTRADO"
+          }
+          Write-Output "RUNNER_OK"
