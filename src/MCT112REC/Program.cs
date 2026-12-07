@@ -14,7 +14,7 @@ internal static class Program
         try
         {
             string app = AppContext.BaseDirectory;
-            string cfgPath = Path.Combine(app, "CONFIG", "MCT112REC.CFG");
+            string cfgPath = Path.GetFullPath(Path.Combine(app, "..", "CONFIG", "MCT112REC.CFG"));
             string? oneFile = null;
             for (int i = 0; i < args.Length; i++)
             {
@@ -285,7 +285,7 @@ internal static class ReportWriter
         var a=wb.Worksheets.Add("Archivos Procesados");
         string[] ah={"Archivo BLK","Estado","Bytes BLK","SHA-256 BLK","Bloques","Registros","MTI 1240","MTI 1644","Otros","Archivo EBC","Bytes EBC","SHA-256 EBC","BLK procesado","Inicio","Fin"};
         Header(a,ah);
-        for(int i=0;i<files.Count;i++){var f=files[i];int r=i+2;object?[] v={f.InputFile,f.Status,f.InputBytes,f.InputSha256,f.Blocks,f.Records,f.Mti1240,f.Mti1644,f.MtiOther,f.OutputFile,f.OutputBytes,f.OutputSha256,f.ProcessedFile,f.Started,f.Ended};for(int c=0;c<v.Length;c++)a.Cell(r,c+1).Value=XLCellValue.FromObject(v[c]);}
+        for(int i=0;i<files.Count;i++){var f=files[i];int r=i+2;a.Cell(r,1).Value=f.InputFile;a.Cell(r,2).Value=f.Status;a.Cell(r,3).Value=f.InputBytes;a.Cell(r,4).Value=f.InputSha256;a.Cell(r,5).Value=f.Blocks;a.Cell(r,6).Value=f.Records;a.Cell(r,7).Value=f.Mti1240;a.Cell(r,8).Value=f.Mti1644;a.Cell(r,9).Value=f.MtiOther;a.Cell(r,10).Value=f.OutputFile ?? "";a.Cell(r,11).Value=f.OutputBytes;a.Cell(r,12).Value=f.OutputSha256;a.Cell(r,13).Value=f.ProcessedFile ?? "";a.Cell(r,14).Value=f.Started;a.Cell(r,15).Value=f.Ended;}
         Style(a);
 
         var t=wb.Worksheets.Add("Tipos de Registros");Header(t,new[]{"Archivo","MTI 1240","MTI 1644","Otros","Total"});
