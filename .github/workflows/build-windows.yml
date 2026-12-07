@@ -1,0 +1,48 @@
+name: Build MCT112REC Windows
+
+on:
+  push:
+    branches: [ "main" ]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Setup .NET 8 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 8.0.x
+      - name: Compile win-x64 single-file executable
+        run: dotnet publish MCT112REC.sln -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -o publish
+      - name: Package deployment
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path package\BIN, package\CONFIG, package\BATCH, package\INPUT, package\OUTPUT, package\PROCESADOS, package\REPORTS, package\LOGS, package\TEMP | Out-Null
+          Copy-Item publish\MCT112REC.exe package\BIN\
+          Copy-Item CONFIG\MCT112REC.CFG.example package\CONFIG\MCT112REC.CFG
+          Copy-Item BATCH\COMPILAR_WINDOWS.BAT package\BATCH\
+          @'
+          @echo off
+          "%~dp0..\BIN\MCT112REC.exe" %*
+          exit /b %ERRORLEVEL%
+          '@ | Set-Content -Encoding ASCII package\BATCH\EJECUTAR_MCT112REC.BAT
+          @'
+          MCT112REC v1.0.0 - paquete de compilacion preliminar
+          IMPORTANTE:
+          1. Revisar CONFIG\MCT112REC.CFG antes de ejecutar.
+          2. Configurar RUTA_PLANTILLA_CABECERA con una cabecera EBC aprobada.
+          3. Esta compilacion NO esta autorizada para produccion.
+          4. La salida XLSX y la reconstruccion definitiva deben superar las pruebas de aceptacion.
+          '@ | Set-Content -Encoding UTF8 package\LEEME.txt
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: MCT112REC-v1.0.0-win-x64
+          path: package
+          if-no-files-found: error
