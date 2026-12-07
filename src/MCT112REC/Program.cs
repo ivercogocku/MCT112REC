@@ -1,398 +1,308 @@
 using System.Globalization;
 using System.Security.Cryptography;
 using System.Text;
-using System.Text.Json;
+using ClosedXML.Excel;
 
 namespace MCT112REC;
 
 internal static class Program
 {
-    private const int PhysicalBlockLength = 1014;
-    private const int UsefulBlockLength = 1012;
-    private const int HeaderLength = 128;
-
+    private const int PhysicalBlock = 1014, UsefulBlock = 1012, HeaderSize = 128;
     private static int Main(string[] args)
     {
+        BatchLogger? log = null;
         try
         {
-            var root = AppContext.BaseDirectory;
-            var configPath = args.Length > 0 ? Path.GetFullPath(args[0]) : Path.Combine(root, "CONFIG", "MCT112REC.CFG");
-            if (!File.Exists(configPath))
+            string app = AppContext.BaseDirectory;
+            string cfgPath = Path.Combine(app, "CONFIG", "MCT112REC.CFG");
+            string? oneFile = null;
+            for (int i = 0; i < args.Length; i++)
             {
-                Console.Error.WriteLine($"No existe la configuración: {configPath}");
-                return 2;
+                if (args[i].Equals("--config", StringComparison.OrdinalIgnoreCase) && i + 1 < args.Length) cfgPath = Path.GetFullPath(args[++i]);
+                else if (args[i].Equals("--file", StringComparison.OrdinalIgnoreCase) && i + 1 < args.Length) oneFile = args[++i];
+                else if (!args[i].StartsWith("--")) oneFile = args[i];
             }
+            if (!File.Exists(cfgPath)) throw new FileNotFoundException("No existe MCT112REC.CFG.", cfgPath);
+            Config cfg = Config.Load(cfgPath);
+            cfg.CreateFolders();
+            string runId = DateTime.Now.ToString("yyyyMMdd_HHmmss_fff", CultureInfo.InvariantCulture) + "_" + Guid.NewGuid().ToString("N")[..8];
+            DateTime started = DateTime.Now;
+            log = new BatchLogger(cfg.LogDir, runId);
+            log.Info($"MCT112REC v1.0.0 | RUN_ID={runId}");
+            log.Info($"Configuración={cfgPath}");
+            log.Info($"Rutas INPUT={cfg.InputDir}; OUTPUT={cfg.OutputDir}; PROCESADOS={cfg.ProcessedDir}; REPORTS={cfg.ReportDir}; LOGS={cfg.LogDir}; TEMP={cfg.TempDir}");
 
-            var cfg = Config.Load(configPath);
-            cfg.EnsureDirectories();
-            var runId = DateTime.Now.ToString("yyyyMMdd_HHmmss_fff", CultureInfo.InvariantCulture) + "_" + Guid.NewGuid().ToString("N")[..8];
-            var started = DateTime.Now;
-            var logger = new BatchLogger(cfg.LogDirectory, runId);
-            logger.Info($"MCT112REC v1.0.0 | RUN_ID={runId}");
-            logger.Info($"CFG={configPath}");
-            logger.Info($"Inicio={started:O}");
-
-            var files = Directory.GetFiles(cfg.InputDirectory, cfg.Mask, SearchOption.TopDirectoryOnly)
-                .Where(f => string.Equals(Path.GetExtension(f), ".blk", StringComparison.OrdinalIgnoreCase))
-                .OrderBy(f => f, StringComparer.OrdinalIgnoreCase).ToArray();
-
-            if (files.Length == 0)
-            {
-                logger.Info("No hay archivos BLK para procesar.");
-                logger.Close();
-                ReportWriter.Write(cfg.ReportDirectory, runId, started, DateTime.Now, Array.Empty<FileResult>(), "VALIDADO");
-                return 0;
-            }
-
+            string[] files = oneFile == null
+                ? Directory.GetFiles(cfg.InputDir, cfg.Mask, SearchOption.TopDirectoryOnly)
+                    .Where(x => Path.GetExtension(x).Equals(".BLK", StringComparison.OrdinalIgnoreCase)).OrderBy(x => x, StringComparer.OrdinalIgnoreCase).ToArray()
+                : new[] { Path.IsPathRooted(oneFile) ? oneFile : Path.Combine(cfg.InputDir, oneFile) };
+            if (files.Any(x => !File.Exists(x))) throw new FileNotFoundException("No existe el BLK solicitado.", files.First(x => !File.Exists(x)));
             var results = new List<FileResult>();
-            foreach (var file in files)
-            {
-                var result = ProcessFile(file, cfg, runId, logger);
-                results.Add(result);
-            }
-
-            var batchStatus = results.Any(r => r.Status == "RECHAZADO") || results.Any(r => r.Status == "OBSERVADO")
-                ? "OBSERVADO" : "VALIDADO";
-            logger.Info($"Estado lote={batchStatus}");
-            logger.Info($"Fin={DateTime.Now:O}");
-            logger.Close();
-            ReportWriter.Write(cfg.ReportDirectory, runId, started, DateTime.Now, results, batchStatus);
+            foreach (string path in files) results.Add(ProcessOne(path, cfg, runId, log));
+            string batchStatus = results.Any(x => x.Status != "VALIDADO") ? "OBSERVADO" : "VALIDADO";
+            DateTime ended = DateTime.Now;
+            log.Info($"Resumen lote: archivos={results.Count}; VALIDADO={results.Count(x => x.Status == "VALIDADO")}; OBSERVADO={results.Count(x => x.Status == "OBSERVADO")}; RECHAZADO={results.Count(x => x.Status == "RECHAZADO")}; estado={batchStatus}");
+            ReportWriter.Write(cfg.ReportDir, runId, started, ended, batchStatus, results);
+            log.Info($"Excel generado=MCT112REC_{runId}.xlsx");
+            log.Info($"Fin={ended:O}");
+            log.Close(); log = null;
             return batchStatus == "VALIDADO" ? 0 : 1;
         }
         catch (Exception ex)
         {
-            Console.Error.WriteLine(ex);
-            return 3;
+            log?.Error("ERROR DE LOTE: " + ex);
+            log?.Close();
+            Console.Error.WriteLine(ex.Message);
+            return 2;
         }
     }
 
-    private static FileResult ProcessFile(string inputPath, Config cfg, string runId, BatchLogger logger)
+    private static FileResult ProcessOne(string path, Config cfg, string runId, BatchLogger log)
     {
-        var started = DateTime.Now;
-        var name = Path.GetFileName(inputPath);
-        var result = new FileResult { InputFile = name, Status = "RECHAZADO", Started = started };
-        string? tempPath = null;
-        string? publishedPath = null;
-
+        DateTime start = DateTime.Now;
+        var r = new FileResult { InputFile = Path.GetFileName(path), Started = start, Status = "RECHAZADO" };
+        string? tmp = null;
         try
         {
-            var inputBytes = File.ReadAllBytes(inputPath);
-            result.InputBytes = inputBytes.Length;
-            result.Sha256 = Convert.ToHexString(SHA256.HashData(inputBytes));
-            logger.Info($"--- Archivo {name} | inicio={started:O} | bytes={inputBytes.Length} | SHA256={result.Sha256}");
-
-            var parsed = BlkParser.Parse(inputBytes, cfg, logger);
-            result.PhysicalBlocks = parsed.PhysicalBlocks;
-            result.LogicalRecords = parsed.Records.Count;
-            result.Mti1240 = parsed.Records.Count(r => r.Mti == "1240");
-            result.Mti1644 = parsed.Records.Count(r => r.Mti == "1644");
-            result.MtiOther = parsed.Records.Count - result.Mti1240 - result.Mti1644;
-
-            if (parsed.Records.Count == 0)
-                throw new InvalidDataException("No se encontraron registros lógicos.");
-
-            var header = EbcHeader.Build(cfg.HeaderTemplatePath, DateTime.Now, logger);
-            var ebc = EbcWriter.Build(header, parsed.Records);
-            result.OutputBytes = ebc.Length;
-            result.OutputRecords = parsed.Records.Count;
-            result.OutputSha256 = Convert.ToHexString(SHA256.HashData(ebc));
-
-            var baseName = Path.GetFileNameWithoutExtension(name);
-            var outputName = $"{baseName}_{runId}.EBC";
-            tempPath = Path.Combine(cfg.TempDirectory, outputName + ".tmp");
-            publishedPath = Path.Combine(cfg.OutputDirectory, outputName);
-            if (File.Exists(publishedPath))
-                throw new IOException($"El archivo de salida ya existe: {publishedPath}");
-
-            File.WriteAllBytes(tempPath, ebc);
-            var check = File.ReadAllBytes(tempPath);
-            if (!check.AsSpan().SequenceEqual(ebc))
-                throw new InvalidDataException("La validación binaria del temporal falló.");
-
-            ValidateEbc(check, parsed.Records, cfg, result, logger);
-            File.Move(tempPath, publishedPath, false);
-            result.OutputFile = outputName;
-
+            byte[] source = File.ReadAllBytes(path);
+            r.InputBytes = source.Length;
+            r.InputSha256 = HexSha(source);
+            log.Info($"INICIO ARCHIVO={r.InputFile}; bytes={r.InputBytes}; SHA256={r.InputSha256}; fecha={start:O}");
+            ParsedBlk parsed = BlkParser.Parse(source, log);
+            r.Blocks = parsed.Blocks; r.Records = parsed.Records.Count;
+            r.Mti1240 = parsed.Records.Count(x => x.Mti == "1240");
+            r.Mti1644 = parsed.Records.Count(x => x.Mti == "1644");
+            r.MtiOther = r.Records - r.Mti1240 - r.Mti1644;
+            byte[] header = EbcHeader.Build(DateTime.Now);
+            byte[] output = EbcWriter.Build(header, parsed.Records);
+            r.OutputBytes = output.Length; r.OutputSha256 = HexSha(output);
+            string stem = Path.GetFileNameWithoutExtension(path);
+            string outName = $"{stem}_{runId}.EBC";
+            tmp = Path.Combine(cfg.TempDir, outName + ".tmp");
+            string final = Path.Combine(cfg.OutputDir, outName);
+            if (File.Exists(final) || File.Exists(tmp)) throw new IOException("El nombre de salida ya existe; no se sobrescribe.");
+            File.WriteAllBytes(tmp, output);
+            byte[] persisted = File.ReadAllBytes(tmp);
+            if (!persisted.AsSpan().SequenceEqual(output)) throw new InvalidDataException("La lectura del temporal no coincide.");
+            EbcWriter.Validate(persisted, header, parsed.Records, r);
+            File.Move(tmp, final, false); tmp = null;
+            r.OutputFile = outName;
             try
             {
-                var processedName = $"{baseName}_{runId}.BLK";
-                var processedPath = Path.Combine(cfg.ProcessedDirectory, processedName);
-                if (File.Exists(processedPath))
-                    throw new IOException($"El BLK procesado ya existe: {processedPath}");
-                File.Move(inputPath, processedPath, false);
-                result.ProcessedFile = processedName;
-                result.Status = "VALIDADO";
+                string processedName = $"{stem}_{runId}.BLK";
+                string processed = Path.Combine(cfg.ProcessedDir, processedName);
+                if (File.Exists(processed)) throw new IOException("El BLK de destino ya existe.");
+                File.Move(path, processed, false);
+                r.ProcessedFile = processedName; r.Status = "VALIDADO";
             }
-            catch (Exception moveEx)
+            catch (Exception moveError)
             {
-                result.Status = "OBSERVADO";
-                result.Warnings.Add("EBC publicado, pero no se pudo mover el BLK a PROCESADOS: " + moveEx.Message);
-                logger.Error(result.Warnings[^1]);
+                r.Status = "OBSERVADO";
+                r.Warnings.Add("EBC validado y publicado, pero BLK no movido a PROCESADOS: " + moveError.Message);
+                log.Error(r.Warnings[^1]);
             }
+            r.Checks.Add(new CheckResult("SHA-256 de entrada", "OK", "Hash calculado y registrado."));
+            r.Checks.Add(new CheckResult("Estructura BLK", "OK", $"{r.Blocks} bloques; {r.Records} registros."));
+            r.Checks.Add(new CheckResult("Registros EBC", "OK", "Longitudes, contenido y orden comparados contra BLK."));
+            r.Checks.Add(new CheckResult("Relleno EBC", "OK", "Bytes 00 hasta alineamiento de 4 bytes."));
+            log.Info($"VALIDACIONES archivo={r.InputFile}: bloques={r.Blocks}; registros={r.Records}; MTI1240={r.Mti1240}; MTI1644={r.Mti1644}; otros={r.MtiOther}; EBC_bytes={r.OutputBytes}; EBC_SHA256={r.OutputSha256}");
         }
         catch (Exception ex)
         {
-            result.Status = "RECHAZADO";
-            result.Errors.Add(ex.Message);
-            logger.Error($"Archivo {name}: {ex}");
-            if (tempPath is not null && File.Exists(tempPath))
-            {
-                try { File.Delete(tempPath); } catch { /* preserve original error */ }
-            }
+            r.Status = "RECHAZADO"; r.Errors.Add(ex.Message);
+            log.Error($"RECHAZADO archivo={r.InputFile}; detalle={ex}");
+            if (tmp != null && File.Exists(tmp)) { try { File.Delete(tmp); } catch { } }
         }
-        finally
-        {
-            result.Ended = DateTime.Now;
-            logger.Info($"Archivo {name} | estado={result.Status} | fin={result.Ended:O}");
-        }
-        return result;
+        r.Ended = DateTime.Now;
+        log.Info($"FIN ARCHIVO={r.InputFile}; estado={r.Status}; duración_seg={(r.Ended-r.Started).TotalSeconds:F3}");
+        return r;
     }
 
-    private static void ValidateEbc(byte[] ebc, IReadOnlyList<LogicalRecord> expected, Config cfg, FileResult result, BatchLogger logger)
-    {
-        if (ebc.Length < HeaderLength)
-            throw new InvalidDataException("EBC menor a la cabecera de 128 bytes.");
-        var offset = HeaderLength;
-        var count = 0;
-        while (offset < ebc.Length)
-        {
-            if (offset + 4 > ebc.Length)
-                throw new InvalidDataException($"Descriptor truncado en offset {offset}.");
-            var len = ReadBigEndian24(ebc, offset + 1);
-            var bodyStart = offset + 4;
-            if (len <= 0 || bodyStart + len > ebc.Length)
-                throw new InvalidDataException($"Longitud EBC inválida en offset {offset}: {len}.");
-            var body = ebc.AsSpan(bodyStart, len);
-            if (body.Length < 4)
-                throw new InvalidDataException($"Registro EBC demasiado corto en offset {offset}.");
-            count++;
-            var alignedEnd = Align4(bodyStart + len);
-            if (alignedEnd > ebc.Length)
-                throw new InvalidDataException($"Alineamiento fuera de archivo en offset {offset}.");
-            for (var p = bodyStart + len; p < alignedEnd; p++)
-            {
-                if (ebc[p] != 0x40)
-                    throw new InvalidDataException($"Byte de relleno distinto de 0x40 en offset {p}.");
-            }
-            offset = alignedEnd;
-        }
-        if (offset != ebc.Length)
-            throw new InvalidDataException("El archivo EBC no termina en un límite de registro.");
-        if (count != expected.Count)
-            throw new InvalidDataException($"Cantidad de registros EBC ({count}) distinta de BLK ({expected.Count}).");
-
-        result.Validations.Add(new ValidationResult("EBC header 128 bytes", "OK", "Cabecera presente."));
-        result.Validations.Add(new ValidationResult("Descriptores y longitudes", "OK", $"{count} registros dentro del límite."));
-        result.Validations.Add(new ValidationResult("Alineamiento", "OK", "Relleno 0x40 verificado."));
-        logger.Info($"Validación EBC OK: registros={count}, bytes={ebc.Length}");
-    }
-
-    private static int ReadBigEndian24(byte[] data, int offset) => (data[offset] << 16) | (data[offset + 1] << 8) | data[offset + 2];
-    private static int Align4(int value) => (value + 3) & ~3;
+    internal static string HexSha(byte[] b) => Convert.ToHexString(SHA256.HashData(b));
 }
 
 internal sealed class Config
 {
-    public string InputDirectory { get; private init; } = "";
-    public string OutputDirectory { get; private init; } = "";
-    public string ProcessedDirectory { get; private init; } = "";
-    public string ReportDirectory { get; private init; } = "";
-    public string LogDirectory { get; private init; } = "";
-    public string TempDirectory { get; private init; } = "";
-    public string Mask { get; private init; } = "*.BLK";
-    public string? HeaderTemplatePath { get; private init; }
-
+    public string InputDir { get; init; } = ""; public string OutputDir { get; init; } = "";
+    public string ProcessedDir { get; init; } = ""; public string ReportDir { get; init; } = "";
+    public string LogDir { get; init; } = ""; public string TempDir { get; init; } = "";
+    public string Mask { get; init; } = "*.BLK";
     public static Config Load(string path)
     {
-        var data = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-        foreach (var raw in File.ReadAllLines(path, Encoding.UTF8))
+        var d = new Dictionary<string,string>(StringComparer.OrdinalIgnoreCase);
+        foreach (string raw in File.ReadLines(path, Encoding.UTF8))
         {
-            var line = raw.Trim();
-            if (line.Length == 0 || line.StartsWith(';') || line.StartsWith('#') || line.StartsWith('[')) continue;
-            var idx = line.IndexOf('=');
-            if (idx > 0) data[line[..idx].Trim()] = line[(idx + 1)..].Trim().Trim('"');
+            string s=raw.Trim(); if (s.Length==0 || s.StartsWith(';') || s.StartsWith('#') || s.StartsWith('[')) continue;
+            int p=s.IndexOf('='); if(p>0)d[s[..p].Trim()]=s[(p+1)..].Trim().Trim('"');
         }
-        string Get(string key, string? fallback = null)
-            => data.TryGetValue(key, out var v) ? v : fallback ?? throw new InvalidDataException($"Falta parámetro CFG: {key}");
-        return new Config
-        {
-            InputDirectory = Path.GetFullPath(Get("RUTA_BLK")),
-            OutputDirectory = Path.GetFullPath(Get("RUTA_EBC")),
-            ProcessedDirectory = Path.GetFullPath(Get("RUTA_BLK_PROCESADOS")),
-            ReportDirectory = Path.GetFullPath(Get("RUTA_EXCEL")),
-            LogDirectory = Path.GetFullPath(Get("RUTA_LOG")),
-            TempDirectory = Path.GetFullPath(Get("RUTA_TEMP")),
-            Mask = Get("MASCARA", "*.BLK"),
-            HeaderTemplatePath = data.TryGetValue("RUTA_PLANTILLA_CABECERA", out var h) && h.Length > 0 ? Path.GetFullPath(h) : null
+        string Get(string k) => d.TryGetValue(k,out string? v) && v.Length>0 ? v : throw new InvalidDataException($"Falta parámetro CFG: {k}");
+        return new Config {
+            InputDir=Path.GetFullPath(Get("RUTA_BLK")), OutputDir=Path.GetFullPath(Get("RUTA_EBC")),
+            ProcessedDir=Path.GetFullPath(Get("RUTA_BLK_PROCESADOS")), ReportDir=Path.GetFullPath(Get("RUTA_EXCEL")),
+            LogDir=Path.GetFullPath(Get("RUTA_LOG")), TempDir=Path.GetFullPath(Get("RUTA_TEMP")),
+            Mask=d.TryGetValue("MASCARA",out string? m) ? m : "*.BLK"
         };
     }
-
-    public void EnsureDirectories()
-    {
-        foreach (var p in new[] { InputDirectory, OutputDirectory, ProcessedDirectory, ReportDirectory, LogDirectory, TempDirectory })
-            Directory.CreateDirectory(p);
-    }
+    public void CreateFolders() { foreach(var p in new[]{InputDir,OutputDir,ProcessedDir,ReportDir,LogDir,TempDir}) Directory.CreateDirectory(p); }
 }
 
-internal sealed class ParsedBlk
-{
-    public required List<LogicalRecord> Records { get; init; }
-    public int PhysicalBlocks { get; init; }
-}
-
-internal sealed class LogicalRecord
-{
-    public required byte[] Data { get; init; }
-    public required string Mti { get; init; }
-    public int SourceOffset { get; init; }
-}
+internal sealed record LogicalRecord(byte[] Data, string Mti, int SourceOffset);
+internal sealed record ParsedBlk(List<LogicalRecord> Records, int Blocks);
 
 internal static class BlkParser
 {
-    public static ParsedBlk Parse(byte[] bytes, Config cfg, BatchLogger logger)
+    public static ParsedBlk Parse(byte[] source, BatchLogger log)
     {
-        if (bytes.Length == 0 || bytes.Length % 1014 != 0)
-            throw new InvalidDataException($"BLK debe estar formado por bloques de 1014 bytes; recibido={bytes.Length}.");
-        var blocks = bytes.Length / 1014;
-        var stream = new List<byte>(blocks * 1012);
-        for (var i = 0; i < blocks; i++)
+        if (source.Length==0 || source.Length%1014!=0)
+            throw new InvalidDataException($"Longitud BLK no es múltiplo de 1014: {source.Length}.");
+        int blocks=source.Length/1014;
+        using var ms = new MemoryStream(blocks*1012);
+        for(int i=0;i<blocks;i++)
         {
-            var start = i * 1014;
-            stream.AddRange(bytes.AsSpan(start, 1012).ToArray());
-            if (bytes[start + 1012] != 0x40 || bytes[start + 1013] != 0x40)
-                throw new InvalidDataException($"Relleno físico BLK no es 40 40 en bloque {i + 1}, offset {start + 1012}.");
+            int p=i*1014;
+            if(source[p+1012]!=0x40 || source[p+1013]!=0x40)
+                throw new InvalidDataException($"Filler físico distinto de 40 40 en bloque {i+1}, offset {p+1012}.");
+            ms.Write(source,p,1012);
         }
-
-        // The historical reconstruction contract is a 4-byte record descriptor followed by its body.
-        // Do not infer boundaries from MTI byte patterns inside record payloads.
-        var records = new List<LogicalRecord>();
-        var cursor = 0;
-        while (cursor < stream.Count)
+        byte[] stream=ms.ToArray();
+        var records=new List<LogicalRecord>();
+        int offset=0;
+        while(offset+4<=stream.Length)
         {
-            if (cursor + 4 > stream.Count)
-                throw new InvalidDataException($"Descriptor BLK truncado en offset lógico {cursor}.");
-            var length = ReadLength(stream, cursor);
-            if (length <= 0 || cursor + 4 + length > stream.Count)
-                throw new InvalidDataException($"Longitud lógica BLK inválida en offset {cursor}: {length}.");
-            var body = stream.Skip(cursor + 4).Take(length).ToArray();
-            var mti = DetectMti(body);
-            records.Add(new LogicalRecord { Data = body, Mti = mti, SourceOffset = cursor });
-            cursor = Align4(cursor + 4 + length);
-            if (cursor > stream.Count)
-                throw new InvalidDataException($"Alineamiento excede el flujo BLK en offset {cursor}.");
+            uint length=(uint)((stream[offset]<<24)|(stream[offset+1]<<16)|(stream[offset+2]<<8)|stream[offset+3]);
+            if(length==0) break;
+            if(length>32756 || offset+4L+length>stream.Length)
+                throw new InvalidDataException($"Descriptor BLK inválido en offset {offset}; longitud={length}.");
+            byte[] body=stream.AsSpan(offset+4,(int)length).ToArray();
+            records.Add(new LogicalRecord(body, DetectMti(body), offset));
+            offset+=4+(int)length; // BLK records are contiguous; no per-record alignment.
         }
-        logger.Info($"BLK parseado: bloques={blocks}, registros={records.Count}");
-        return new ParsedBlk { Records = records, PhysicalBlocks = blocks };
+        if(records.Count==0) throw new InvalidDataException("No se encontraron registros en BLK.");
+        // After the last logical record only zero termination/fill bytes are accepted.
+        for(int i=offset;i<stream.Length;i++)
+            if(stream[i]!=0x00 && stream[i]!=0x40)
+                throw new InvalidDataException($"Dato no reconocido después del último registro BLK, offset lógico {i}, valor {stream[i]:X2}.");
+        log.Info($"BLK: {blocks} bloques físicos, {records.Count} registros lógicos, fin_registros={offset}, bytes_relleno_final={stream.Length-offset}.");
+        return new ParsedBlk(records,blocks);
     }
-
-    private static int ReadLength(List<byte> stream, int offset)
-        => (stream[offset] << 24) | (stream[offset + 1] << 16) | (stream[offset + 2] << 8) | stream[offset + 3];
-
-    private static string DetectMti(byte[] body)
+    private static string DetectMti(byte[] b)
     {
-        if (body.Length >= 4)
-        {
-            var s = Encoding.ASCII.GetString(body, 0, 4);
-            if (s.All(char.IsDigit)) return s;
-        }
-        return "????";
-    }
-    private static int Align4(int value) => (value + 3) & ~3;
-}
-
-internal static class EbcWriter
-{
-    public static byte[] Build(byte[] header, IReadOnlyList<LogicalRecord> records)
-    {
-        using var ms = new MemoryStream();
-        ms.Write(header);
-        foreach (var record in records)
-        {
-            WriteDescriptor(ms, record.Data.Length);
-            ms.Write(record.Data);
-            while ((ms.Position & 3) != 0) ms.WriteByte(0x40);
-        }
-        return ms.ToArray();
-    }
-
-    private static void WriteDescriptor(Stream stream, int length)
-    {
-        if (length > 0xFFFFFF) throw new InvalidDataException($"Registro supera longitud descriptor 24-bit: {length}");
-        stream.WriteByte(0x40);
-        stream.WriteByte((byte)((length >> 16) & 0xff));
-        stream.WriteByte((byte)((length >> 8) & 0xff));
-        stream.WriteByte((byte)(length & 0xff));
+        if(b.Length<4)return "????";
+        Span<char> chars=stackalloc char[4];
+        for(int i=0;i<4;i++){ if(b[i]<0xF0||b[i]>0xF9)return "????"; chars[i]=(char)('0'+b[i]-0xF0); }
+        return new string(chars);
     }
 }
 
 internal static class EbcHeader
 {
-    // Header template is explicitly supplied after the initial EBC structure has been verified.
-    // This prevents fabricating unknown constant bytes or timestamp field offsets.
-    public static byte[] Build(string? templatePath, DateTime now, BatchLogger logger)
+    private const string TemplateHex = "3000007C0000000032363132303331323331333539313236313230333132333133353931003E0001000000000000000001000000000000007FF400000001000000000000000000000000000000000100000000000000000000000000000000000000000000000000000000005800330200000000000000000000000000000000";
+    public static byte[] Build(DateTime now)
     {
-        if (string.IsNullOrWhiteSpace(templatePath) || !File.Exists(templatePath))
-            throw new InvalidDataException("No se ha configurado una plantilla EBC de cabecera verificada (RUTA_PLANTILLA_CABECERA).");
-        var bytes = File.ReadAllBytes(templatePath);
-        if (bytes.Length < 128)
-            throw new InvalidDataException("La plantilla EBC no contiene 128 bytes de cabecera.");
-        var header = bytes.AsSpan(0, 128).ToArray();
-        logger.Info("Cabecera EBC: se utilizó plantilla binaria verificada; no se modificaron campos temporales.");
-        return header;
+        byte[] h=Convert.FromHexString(TemplateHex);
+        if(h.Length!=128)throw new InvalidDataException("Plantilla interna de cabecera no tiene 128 bytes.");
+        string ts=now.ToString("yyMMddHHmmssff",CultureInfo.InvariantCulture);
+        byte[] tb=Encoding.ASCII.GetBytes(ts);
+        tb.CopyTo(h,8); tb.CopyTo(h,22);
+        return h;
+    }
+}
+
+internal static class EbcWriter
+{
+    public static byte[] Build(byte[] header,IReadOnlyList<LogicalRecord> records)
+    {
+        using var ms=new MemoryStream(); ms.Write(header);
+        foreach(var r in records)
+        {
+            int n=r.Data.Length; if(n>0xFFFFFF)throw new InvalidDataException($"Registro excede longitud EBC de 24 bits: {n}.");
+            ms.WriteByte(0x40); ms.WriteByte((byte)(n>>16)); ms.WriteByte((byte)(n>>8)); ms.WriteByte((byte)n);
+            ms.Write(r.Data);
+            while((ms.Position&3)!=0)ms.WriteByte(0x00);
+        }
+        return ms.ToArray();
+    }
+    public static void Validate(byte[] ebc,byte[] header,IReadOnlyList<LogicalRecord> records,FileResult result)
+    {
+        if(ebc.Length<128 || !ebc.AsSpan(0,128).SequenceEqual(header))throw new InvalidDataException("Cabecera EBC difiere de la generada.");
+        int pos=128;
+        for(int i=0;i<records.Count;i++)
+        {
+            if(pos+4>ebc.Length || ebc[pos]!=0x40)throw new InvalidDataException($"Descriptor EBC inválido en registro {i+1}, offset {pos}.");
+            int n=(ebc[pos+1]<<16)|(ebc[pos+2]<<8)|ebc[pos+3];
+            if(n!=records[i].Data.Length)throw new InvalidDataException($"Longitud EBC distinta en registro {i+1}: {n} vs {records[i].Data.Length}.");
+            pos+=4;
+            if(pos+n>ebc.Length || !ebc.AsSpan(pos,n).SequenceEqual(records[i].Data))
+                throw new InvalidDataException($"Contenido/orden EBC difiere del BLK en registro {i+1}.");
+            pos+=n;
+            while((pos&3)!=0){if(pos>=ebc.Length||ebc[pos]!=0x00)throw new InvalidDataException($"Padding EBC no es 00 en offset {pos}.");pos++;}
+        }
+        if(pos!=ebc.Length)throw new InvalidDataException($"Bytes sobrantes en EBC: offset final {pos}, tamaño {ebc.Length}.");
+        result.Checks.Add(new CheckResult("Cabecera 128 bytes","OK","Constantes conservadas; campos temporales generados."));
+        result.Checks.Add(new CheckResult("Cantidad y longitudes","OK",$"{records.Count} registros comparados."));
+        result.Checks.Add(new CheckResult("Contenido y orden","OK","Comparación byte a byte de cada cuerpo BLK/EBC."));
+        result.Checks.Add(new CheckResult("Padding EBC","OK","Relleno 00 verificado."));
     }
 }
 
 internal sealed class FileResult
 {
-    public string InputFile { get; set; } = "";
-    public string Status { get; set; } = "";
-    public string? OutputFile { get; set; }
-    public string? ProcessedFile { get; set; }
-    public int InputBytes { get; set; }
-    public int OutputBytes { get; set; }
-    public int PhysicalBlocks { get; set; }
-    public int LogicalRecords { get; set; }
-    public int OutputRecords { get; set; }
-    public int Mti1240 { get; set; }
-    public int Mti1644 { get; set; }
-    public int MtiOther { get; set; }
-    public string Sha256 { get; set; } = "";
-    public string OutputSha256 { get; set; } = "";
-    public DateTime Started { get; set; }
-    public DateTime Ended { get; set; }
-    public List<string> Warnings { get; } = new();
-    public List<string> Errors { get; } = new();
-    public List<ValidationResult> Validations { get; } = new();
+    public string InputFile {get;set;}=""; public string Status {get;set;}="";
+    public string? OutputFile {get;set;} public string? ProcessedFile {get;set;}
+    public int InputBytes {get;set;} public int OutputBytes {get;set;} public int Blocks {get;set;} public int Records {get;set;}
+    public int Mti1240 {get;set;} public int Mti1644 {get;set;} public int MtiOther {get;set;}
+    public string InputSha256 {get;set;}=""; public string OutputSha256 {get;set;}="";
+    public DateTime Started {get;set;} public DateTime Ended {get;set;}
+    public List<string> Warnings {get;}=new(); public List<string> Errors {get;}=new(); public List<CheckResult> Checks {get;}=new();
 }
-internal sealed record ValidationResult(string Name, string Status, string Detail);
+internal sealed record CheckResult(string Name,string Status,string Detail);
 
 internal sealed class BatchLogger
 {
-    private readonly StreamWriter _writer;
-    public BatchLogger(string folder, string runId)
-    {
-        _writer = new StreamWriter(Path.Combine(folder, $"MCT112REC_{runId}.LOG"), false, new UTF8Encoding(false)) { AutoFlush = true };
-    }
-    public void Info(string message) => _writer.WriteLine($"{DateTime.Now:O} INFO  {message}");
-    public void Error(string message) => _writer.WriteLine($"{DateTime.Now:O} ERROR {message}");
-    public void Close() => _writer.Dispose();
+    private readonly StreamWriter w;
+    public BatchLogger(string folder,string id){w=new StreamWriter(Path.Combine(folder,$"MCT112REC_{id}.LOG"),false,new UTF8Encoding(false)){AutoFlush=true};}
+    public void Info(string s)=>w.WriteLine($"{DateTime.Now:O} INFO  {s}");
+    public void Error(string s)=>w.WriteLine($"{DateTime.Now:O} ERROR {s}");
+    public void Close()=>w.Dispose();
 }
 
 internal static class ReportWriter
 {
-    public static void Write(string folder, string runId, DateTime started, DateTime ended, IReadOnlyList<FileResult> files, string status)
+    public static void Write(string folder,string runId,DateTime started,DateTime ended,string status,IReadOnlyList<FileResult> files)
     {
-        var report = new
-        {
-            Version = "1.0.0",
-            RunId = runId,
-            Started = started,
-            Ended = ended,
-            BatchStatus = status,
-            Totals = new { Files = files.Count, Validated = files.Count(f => f.Status == "VALIDADO"), Observed = files.Count(f => f.Status == "OBSERVADO"), Rejected = files.Count(f => f.Status == "RECHAZADO"), Blocks = files.Sum(f => f.PhysicalBlocks), Records = files.Sum(f => f.LogicalRecords), T1240 = files.Sum(f => f.Mti1240), T1644 = files.Sum(f => f.Mti1644) },
-            Files = files
-        };
-        // JSON executive report is used as the dependency-free baseline; xlsx output will be added after EPPlus/ClosedXML policy is chosen.
-        File.WriteAllText(Path.Combine(folder, $"MCT112REC_{runId}_RESUMEN.json"), JsonSerializer.Serialize(report, new JsonSerializerOptions { WriteIndented = true }), new UTF8Encoding(false));
+        using var wb=new XLWorkbook();
+        var ws=wb.Worksheets.Add("Resumen Ejecutivo");
+        ws.Cell(1,1).Value="MCT112REC v1.0.0 - Resumen del lote";
+        ws.Cell(2,1).Value="Run ID";ws.Cell(2,2).Value=runId;
+        ws.Cell(3,1).Value="Inicio";ws.Cell(3,2).Value=started;
+        ws.Cell(4,1).Value="Fin";ws.Cell(4,2).Value=ended;
+        ws.Cell(5,1).Value="Estado";ws.Cell(5,2).Value=status;
+        string[] labels={"Archivos","Validados","Observados","Rechazados","Bloques físicos","Registros lógicos","MTI 1240","MTI 1644","Otros MTI"};
+        long[] vals={files.Count,files.Count(x=>x.Status=="VALIDADO"),files.Count(x=>x.Status=="OBSERVADO"),files.Count(x=>x.Status=="RECHAZADO"),files.Sum(x=>x.Blocks),files.Sum(x=>x.Records),files.Sum(x=>x.Mti1240),files.Sum(x=>x.Mti1644),files.Sum(x=>x.MtiOther)};
+        for(int i=0;i<labels.Length;i++){ws.Cell(7+i,1).Value=labels[i];ws.Cell(7+i,2).Value=vals[i];}
+        Style(ws);
+
+        var a=wb.Worksheets.Add("Archivos Procesados");
+        string[] ah={"Archivo BLK","Estado","Bytes BLK","SHA-256 BLK","Bloques","Registros","MTI 1240","MTI 1644","Otros","Archivo EBC","Bytes EBC","SHA-256 EBC","BLK procesado","Inicio","Fin"};
+        Header(a,ah);
+        for(int i=0;i<files.Count;i++){var f=files[i];int r=i+2;object?[] v={f.InputFile,f.Status,f.InputBytes,f.InputSha256,f.Blocks,f.Records,f.Mti1240,f.Mti1644,f.MtiOther,f.OutputFile,f.OutputBytes,f.OutputSha256,f.ProcessedFile,f.Started,f.Ended};for(int c=0;c<v.Length;c++)a.Cell(r,c+1).Value=XLCellValue.FromObject(v[c]);}
+        Style(a);
+
+        var t=wb.Worksheets.Add("Tipos de Registros");Header(t,new[]{"Archivo","MTI 1240","MTI 1644","Otros","Total"});
+        for(int i=0;i<files.Count;i++){var f=files[i];int r=i+2;t.Cell(r,1).Value=f.InputFile;t.Cell(r,2).Value=f.Mti1240;t.Cell(r,3).Value=f.Mti1644;t.Cell(r,4).Value=f.MtiOther;t.Cell(r,5).Value=f.Records;} Style(t);
+
+        var vws=wb.Worksheets.Add("Validaciones");Header(vws,new[]{"Archivo","Control","Estado","Detalle"});int vr=2;
+        foreach(var f in files)foreach(var c in f.Checks){vws.Cell(vr,1).Value=f.InputFile;vws.Cell(vr,2).Value=c.Name;vws.Cell(vr,3).Value=c.Status;vws.Cell(vr,4).Value=c.Detail;vr++;}
+        foreach(var f in files)foreach(var e in f.Errors){vws.Cell(vr,1).Value=f.InputFile;vws.Cell(vr,2).Value="Error";vws.Cell(vr,3).Value="ERROR";vws.Cell(vr,4).Value=e;vr++;} Style(vws);
+
+        var integ=wb.Worksheets.Add("Integridad");Header(integ,new[]{"Archivo","SHA-256 BLK","SHA-256 EBC","Bytes BLK","Bytes EBC","Registros BLK/EBC"});
+        for(int i=0;i<files.Count;i++){var f=files[i];int r=i+2;integ.Cell(r,1).Value=f.InputFile;integ.Cell(r,2).Value=f.InputSha256;integ.Cell(r,3).Value=f.OutputSha256;integ.Cell(r,4).Value=f.InputBytes;integ.Cell(r,5).Value=f.OutputBytes;integ.Cell(r,6).Value=$"{f.Records}/{f.Records}";}Style(integ);
+
+        var tr=wb.Worksheets.Add("Trazabilidad");Header(tr,new[]{"Archivo","Evento","Fecha/Hora","Detalle"});int rr=2;
+        foreach(var f in files){tr.Cell(rr,1).Value=f.InputFile;tr.Cell(rr,2).Value="Inicio";tr.Cell(rr,3).Value=f.Started;tr.Cell(rr++,4).Value=$"Bytes={f.InputBytes}; SHA256={f.InputSha256}";tr.Cell(rr,1).Value=f.InputFile;tr.Cell(rr,2).Value="Fin";tr.Cell(rr,3).Value=f.Ended;tr.Cell(rr++,4).Value=$"Estado={f.Status}; EBC={f.OutputFile ?? "-"}; BLK={f.ProcessedFile ?? "-"}";}
+        Style(tr);
+        wb.SaveAs(Path.Combine(folder,$"MCT112REC_{runId}.xlsx"));
     }
+    private static void Header(IXLWorksheet w,string[] h){for(int i=0;i<h.Length;i++)w.Cell(1,i+1).Value=h[i];w.Row(1).Style.Font.Bold=true;w.Row(1).Style.Fill.BackgroundColor=XLColor.LightBlue;w.SheetView.FreezeRows(1);w.Range(1,1,1,h.Length).SetAutoFilter();}
+    private static void Style(IXLWorksheet w){w.Columns().AdjustToContents(8,60);w.SheetView.FreezeRows(1);}
 }
